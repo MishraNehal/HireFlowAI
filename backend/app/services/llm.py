@@ -14,6 +14,7 @@ from openai import (
     APIConnectionError,
     APITimeoutError,
     InternalServerError,
+    NotFoundError,
     OpenAI,
     RateLimitError,
 )
@@ -29,7 +30,13 @@ GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 # RateLimitError, InternalServerError, ...) inherits from APIError, so
 # catching APIError itself would also retry on 400s/401s — failures a
 # different model can't fix. List the specific transient classes instead.
-_RETRYABLE_ERRORS = (APITimeoutError, APIConnectionError, RateLimitError, InternalServerError)
+# NotFoundError (404 model_not_found) is included on purpose: Groq retires
+# model ids (llama-3.3-70b-versatile and llama-3.1-8b-instant were shut down on
+# 2026-08-16), and a different model CAN fix that. If the fallback id is also
+# wrong, the RuntimeError below names both models so the bad setting is obvious.
+_RETRYABLE_ERRORS = (
+    APITimeoutError, APIConnectionError, RateLimitError, InternalServerError, NotFoundError,
+)
 
 
 @lru_cache(maxsize=1)
