@@ -6,15 +6,18 @@ and the async resume_intelligence_agent: it opens a DB session, runs the
 agent via asyncio.run(), and closes the session — mirroring the pattern
 established in pipeline_tasks.py for LangGraph invocation.
 
-process_assessment_task (MCQ/coding/written evaluation) is deferred until
-Judge0 is wired up (Task 4.9) — it isn't needed for the resume upload flow.
+process_assessment_task grades an assessment submission (MCQ exact match,
+coding via Judge0, written via Groq) — see services/assessment_scoring.py for
+the payload contract and scoring rules.
 """
 import asyncio
 import logging
+from typing import Optional
 
 from app.tasks.celery_app import celery_app
 from app.database import SessionLocal
 from app.agents.resume_intelligence import resume_intelligence_agent
+from app.services.assessment_scoring import evaluate_assessment
 
 logger = logging.getLogger("hireflow.tasks.evaluation")
 
@@ -65,6 +68,46 @@ def process_resume_task(self, candidate_id: str, campaign_id: str, company_id: s
     except Exception as e:
         logger.error(
             f"[Tasks:ProcessResume] Error - candidate={candidate_id}: {e}", exc_info=True
+        )
+        raise self.retry(exc=e, countdown=30)
+
+    finally:
+        db.close()
+
+
+@celery_app.task(
+    bind=True,
+    max_retries=3,
+    default_retry_delay=30,
+    name="tasks.process_assessment",
+)
+def process_assessment_task(self, candidate_id: str, round_id: Optional[str], submission: dict):
+    """Grades one candidate's assessment submission and saves the result.
+
+    Retry policy matters here because coding runs on a rate-limited API:
+      * bad payload / unknown ids      -> ValueError, returned as an error (no retry)
+      * Judge0 quota exhausted / key   -> handled INSIDE the scorer: the coding
+        section is flagged for manual review (auto_evaluated=False), no retry
+      * network / 5xx / unexpected     -> retried; Judge0 results are cached, so
+        questions already graded cost no further API requests
+    """
+    logger.info(f"[Tasks:ProcessAssessment] Starting - candidate={candidate_id} round={round_id}")
+    db = SessionLocal()
+
+    try:
+        result = asyncio.run(evaluate_assessment(candidate_id, round_id, submission, db))
+        logger.info(f"[Tasks:ProcessAssessment] Completed - candidate={candidate_id}: {result}")
+        return {"status": "ok", **result}
+
+    except ValueError as e:
+        db.rollback()
+        logger.error(f"[Tasks:ProcessAssessment] Non-retryable error - candidate={candidate_id}: {e}")
+        return {"status": "error", "candidate_id": candidate_id, "reason": str(e)[:500]}
+
+    except Exception as e:
+        db.rollback()
+        logger.error(
+            f"[Tasks:ProcessAssessment] Error - candidate={candidate_id}: {e}", exc_info=True
         )
         raise self.retry(exc=e, countdown=30)
 
